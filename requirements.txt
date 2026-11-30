@@ -1,0 +1,3 @@
+requests>=2.32
+python-telegram-bot>=22.0
+yt-dlp>=2025.1.1
