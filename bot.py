@@ -157,8 +157,12 @@ async def reply(update: Update, text: str) -> None:
 
 
 def _dur(res) -> str:
-    """Длительность + пометка, если трек ещё обрабатывается."""
-    return res.duration_text if res.status_text == "готов" else f"{res.duration_text}, {res.status_text}"
+    """Длительность, состояние обработки и наличие обложки."""
+    parts = [res.duration_text]
+    if res.status_text != "готов":
+        parts.append(res.status_text)
+    parts.append(res.cover_text)
+    return ", ".join(parts)
 
 
 class Progress:

@@ -151,6 +151,7 @@ class UploadResult:
     title: Optional[str] = None
     duration_ms: Optional[int] = None
     matched: bool = False
+    cover_uri: Optional[str] = None
     state: Optional[str] = None
     server_status: Optional[str] = None
 
@@ -160,6 +161,14 @@ class UploadResult:
             return "—"
         total = round(self.duration_ms / 1000)
         return f"{total // 60}:{total % 60:02d}"
+
+    @property
+    def has_cover(self) -> bool:
+        return bool(self.cover_uri)
+
+    @property
+    def cover_text(self) -> str:
+        return "с обложкой" if self.has_cover else "без обложки"
 
     @property
     def status_text(self) -> str:
@@ -175,12 +184,19 @@ class TrackRef:
     track_id: str
     title: str
     artists: list[str] = field(default_factory=list)
+    cover_uri: Optional[str] = None
 
     @property
     def display_name(self) -> str:
         if self.artists:
             return f"{', '.join(self.artists)} - {self.title}"
         return self.title
+
+    @property
+    def cover_url(self) -> Optional[str]:
+        if not self.cover_uri:
+            return None
+        return f"https://{self.cover_uri.lstrip('https://')}"
 
 
 # --------------------------------------------------------------------------- client
@@ -369,6 +385,7 @@ class YandexMusicClient:
                     result.duration_ms = track.get("durationMs") or result.duration_ms
                     result.matched = bool(track.get("matchedTrack"))
                     result.state = track.get("state") or result.state
+                    result.cover_uri = track.get("coverUri") or result.cover_uri
                     return
             if i < attempts - 1:
                 time.sleep(min(2 + i, 5))

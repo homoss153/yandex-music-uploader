@@ -85,7 +85,7 @@ def cmd_upload(args) -> None:
         except YandexMusicError as exc:
             print(f"  ОШИБКА: {exc}")
             continue
-        print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}), ugc-track-id {res.track_id}")
+        print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}, {res.cover_text}), ugc-track-id {res.track_id}")
         if res.server_status:
             print(f"  статус обработки: {res.server_status}")
 
@@ -105,7 +105,7 @@ def cmd_link(args) -> None:
                 except YandexMusicError as exc:
                     print(f"  ОШИБКА: {exc}")
                     continue
-                print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}), ugc-track-id {res.track_id}")
+                print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}, {res.cover_text}), ugc-track-id {res.track_id}")
 
 
 def cmd_cookies(args) -> None:
