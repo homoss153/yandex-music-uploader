@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from fetcher import human_size, prepare_url
+from fetcher import human_size, iter_sources
 from ym_client import YandexMusicClient, YandexMusicError, normalize_cookies
 
 HERE = Path(__file__).resolve().parent
@@ -35,9 +35,12 @@ def load_client(args) -> YandexMusicClient:
 def resolve_playlist(client: YandexMusicClient, spec: str, create: bool) -> dict:
     if spec.isdigit():
         return client.playlist(spec)
-    found = client.find_playlist(spec)
-    if found:
-        return found
+    matches = [p for p in client.playlists() if str(p.get("title", "")).strip().casefold() == spec.strip().casefold()]
+    if len(matches) > 1:
+        kinds = ", ".join(str(p["kind"]) for p in matches)
+        sys.exit(f"плейлистов с названием «{spec}» несколько ({kinds}) — укажи kind числом")
+    if matches:
+        return matches[0]
     if create:
         return client.create_playlist(spec)
     sys.exit(f"плейлист «{spec}» не найден (добавь --create, чтобы создать)")
@@ -97,15 +100,20 @@ def cmd_link(args) -> None:
     with tempfile.TemporaryDirectory(prefix="ym_upload_") as tmp:
         for url in args.urls:
             print(f"\n→ {url}")
-            sources = prepare_url(client, url, Path(tmp))
-            for src in sources:
+            uploaded = []
+            for src in iter_sources(client, url, Path(tmp)):
                 print(f"  скачано: {src.path.name} ({human_size(src.path.stat().st_size)})")
                 try:
-                    res = client.upload_track(src.path, pl["kind"], title=src.title, poll_timeout=args.poll)
+                    res = client.upload_track(src.path, pl["kind"], title=src.title,
+                                              poll_timeout=args.poll, verify=False)
+                    uploaded.append(res)
+                    print(f"  залито: «{res.title}», ugc-track-id {res.track_id}")
                 except YandexMusicError as exc:
                     print(f"  ОШИБКА: {exc}")
-                    continue
-                print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}, {res.cover_text}), ugc-track-id {res.track_id}")
+            if uploaded:
+                client.refresh_results(uploaded, pl["kind"])
+                for res in uploaded:
+                    print(f"  ok: «{res.title}» {res.duration_text} ({res.status_text}, {res.cover_text})")
 
 
 def cmd_cookies(args) -> None:

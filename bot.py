@@ -33,7 +33,7 @@ from telegram.ext import (
     filters,
 )
 
-from fetcher import AUDIO_SUFFIXES, human_size, prepare_url
+from fetcher import AUDIO_SUFFIXES, human_size, iter_sources
 from ym_client import YandexMusicClient, YandexMusicError, normalize_cookies
 
 HERE = Path(__file__).resolve().parent
@@ -56,7 +56,8 @@ HELP = (
     "• трек Яндекс.Музыки — <code>music.yandex.ru/track/123</code>\n"
     "• альбом — <code>music.yandex.ru/album/123</code>\n"
     "• прямой файл — любой URL на .mp3/.flac/.m4a\n"
-    "• YouTube / SoundCloud / прочее — качает yt-dlp\n\n"
+    "• YouTube / SoundCloud / VK / прочее — качает yt-dlp\n"
+    "• набор SoundCloud (<code>/sets/...</code>) — качает и заливает по одному треку\n\n"
     "<b>Команды:</b>\n"
     "/me — чей аккаунт привязан\n"
     "/playlists — список плейлистов\n"
@@ -288,7 +289,13 @@ async def cmd_use(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             chosen = next((p for p in playlists if str(p["kind"]) == spec), None)
             if not chosen:
-                chosen = client.find_playlist(spec)
+                same_title = [p for p in playlists
+                              if str(p.get("title", "")).strip().casefold() == spec.casefold()]
+                if len(same_title) > 1:
+                    kinds = ", ".join(f"«{p['title']}» = {p['kind']}" for p in same_title)
+                    await reply(update, f"Таких плейлистов несколько: {kinds} — выбери через /use <номер>")
+                    return
+                chosen = same_title[0] if same_title else None
         if not chosen:
             await reply(update, "Не нашёл такой плейлист. Глянь /playlists")
             return
@@ -405,28 +412,10 @@ async def process_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE, links: l
 
     report: list[str] = []
     for url in links:
+        await prog.set(f"Ссылка: {url}", force=True)
         with tempfile.TemporaryDirectory(prefix="ymbot_") as tmp:
-            await prog.set(f"Скачиваю: {url}", force=True)
-            try:
-                sources = await asyncio.to_thread(prepare_url, client, url, Path(tmp))
-            except Exception as exc:
-                report.append(f"❌ {url}: {exc}")
-                continue
-            if not sources:
-                report.append(f"❌ {url}: нет треков")
-                continue
-            for i, src in enumerate(sources, 1):
-                await prog.set(
-                    f"Заливаю {i}/{len(sources)}: {src.title} ({human_size(src.path.stat().st_size)})",
-                    force=True,
-                )
-                try:
-                    res = await asyncio.to_thread(
-                        client.upload_track, src.path, pl["kind"], title=src.title
-                    )
-                    report.append(f"✅ «{res.title}» — {_dur(res)}")
-                except YandexMusicError as exc:
-                    report.append(f"❌ {src.title}: {exc}")
+            await _run_link(prog, client, url, Path(tmp), pl, report)
+
     try:
         fresh = await asyncio.to_thread(client.playlist, pl["kind"])
         count = fresh.get("trackCount") or 0
@@ -444,6 +433,44 @@ async def process_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE, links: l
             await reply(update, text)
     else:
         await reply(update, text)
+
+
+async def _run_link(prog: "Progress", client, url: str, workdir: Path, pl: dict, report: list[str]) -> None:
+    """Качает треки по ссылке по одному и сразу заливает — наборы не ждут целиком."""
+    state = {"text": f"Скачиваю: {url}", "done": False}
+
+    def status(text: str) -> None:
+        state["text"] = text
+
+    def work() -> None:
+        uploaded: list = []
+        try:
+            for src in iter_sources(client, url, workdir):
+                size = human_size(src.path.stat().st_size if src.path.exists() else 0)
+                status(f"Заливаю: {src.title} ({size})")
+                try:
+                    uploaded.append(client.upload_track(src.path, pl["kind"], title=src.title, verify=False))
+                    status(f"✅ {src.title}")
+                except YandexMusicError as exc:
+                    report.append(f"❌ {src.title}: {exc}")
+                    status(f"❌ {src.title}")
+            if uploaded:
+                status("Дочитываю метаданные…")
+                client.refresh_results(uploaded, pl["kind"])
+                report.extend(f"✅ «{res.title}» — {_dur(res)}" for res in uploaded)
+            elif not report:
+                report.append(f"❌ {url}: ничего не залилось")
+        except Exception as exc:  # сеть, yt-dlp, разбор ссылки
+            report.append(f"❌ {url}: {exc}")
+        finally:
+            state["done"] = True
+
+    task = asyncio.to_thread(work)
+    while not state["done"]:
+        await prog.set(state["text"])
+        await asyncio.sleep(2)
+    await prog.set(state["text"], force=True)
+    await task
 
 
 async def cmd_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:

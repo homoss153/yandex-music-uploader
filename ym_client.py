@@ -345,12 +345,30 @@ class YandexMusicClient:
             raise YandexMusicError(f"неожиданный ответ upload-url: {info}", payload=info)
 
         data = path.read_bytes()
-        resp = self.session.post(
-            post_target,
-            files={"file": (display_name, data, mime)},
-            headers={"User-Agent": self.user_agent},
-            timeout=max(self.timeout, 600),
-        )
+        resp = None
+        for attempt in (1, 2):
+            try:
+                resp = self.session.post(
+                    post_target,
+                    files={"file": (display_name, data, mime)},
+                    headers={"User-Agent": self.user_agent},
+                    timeout=max(self.timeout, 600),
+                )
+                break
+            except requests.RequestException as exc:
+                # слот одноразовый: на повтор берём свежий upload-url
+                if attempt == 2:
+                    raise YandexMusicError(f"не удалось отправить файл: {exc}") from exc
+                time.sleep(1)
+                info = self._post_form(
+                    "/loader/upload-url",
+                    uid=self.uid,
+                    **{"playlist-id": playlist_id, "path": display_name},
+                )
+                post_target = info["post-target"]
+                ugc_id = info.get("ugc-track-id") or ugc_id
+        if resp is None:
+            raise YandexMusicError("файл не отправлен")
         if resp.status_code not in (200, 201, 202, 204):
             raise YandexMusicError(
                 f"загрузка файла отклонена: HTTP {resp.status_code}: {resp.text[:300]}",
@@ -389,6 +407,33 @@ class YandexMusicClient:
                     return
             if i < attempts - 1:
                 time.sleep(min(2 + i, 5))
+
+    def refresh_results(self, results: list[UploadResult], kind: str | int, attempts: int = 4) -> None:
+        """Дочитывает плейлист и заполняет метаданные сразу для всей пачки загруженных треков."""
+        pending = {r.track_id: r for r in results}
+        if not pending:
+            return
+        for attempt in range(attempts):
+            try:
+                data = self.playlist(kind)
+            except YandexMusicError:
+                return
+            done = 0
+            for item in data.get("tracks") or []:
+                track = item.get("track") or item
+                result = pending.get(str(track.get("id")))
+                if not result:
+                    continue
+                result.title = track.get("title") or result.title
+                result.duration_ms = track.get("durationMs") or result.duration_ms
+                result.matched = bool(track.get("matchedTrack"))
+                result.state = track.get("state") or result.state
+                result.cover_uri = track.get("coverUri") or result.cover_uri
+                done += 1
+            if done >= len(pending):
+                return
+            if attempt < attempts - 1:
+                time.sleep(3)
 
     def poll_status(self, poll_url: Optional[str], timeout: float = 0.0, interval: float = 2.0) -> Optional[str]:
         """Best-effort опрос статуса обработки. Ошибки сети/порта не считаются фатальными."""

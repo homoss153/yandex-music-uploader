@@ -115,21 +115,20 @@ def download_direct(url: str, dest: Path, progress: Optional[ProgressCb] = None)
     return dest
 
 
-def ytdlp_download(url: str, workdir: Path, progress: Optional[ProgressCb] = None) -> Path:
-    try:
-        from yt_dlp import YoutubeDL
-    except ImportError as exc:  # pragma: no cover
-        raise YandexMusicError("yt-dlp не установлен: uv pip install yt-dlp") from exc
+YTDLP_MAX_TRACKS = 50
 
+
+def _ytdlp_opts(workdir: Path, outtmpl: str, progress: Optional[ProgressCb]) -> dict:
     hook = None
     if progress:
         def hook(d):  # noqa: ANN001
             if d.get("status") == "downloading":
-                progress(d.get("downloaded_bytes") or 0, d.get("total_bytes") or d.get("total_bytes_estimate"))
+                progress(d.get("downloaded_bytes") or 0,
+                         d.get("total_bytes") or d.get("total_bytes_estimate"))
 
     opts = {
         "format": "bestaudio/best",
-        "outtmpl": str(workdir / "%(title).150B.%(ext)s"),
+        "outtmpl": str(workdir / outtmpl),
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -145,14 +144,76 @@ def ytdlp_download(url: str, workdir: Path, progress: Optional[ProgressCb] = Non
     proxy = os.getenv("YTDLP_PROXY", "").strip()
     if proxy:
         opts["proxy"] = proxy
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        base = Path(ydl.prepare_filename(info))
-    candidate = base.with_suffix(".mp3")
-    for path in (candidate, base):
+    return opts
+
+
+def _downloaded_path(ydl, info: dict) -> Optional[Path]:
+    """Путь к готовому файлу: сначала из postprocessing, потом из шаблона имени."""
+    for item in info.get("requested_downloads") or []:
+        candidate = Path(item.get("filepath") or "")
+        if candidate.exists():
+            return candidate
+    base = Path(ydl.prepare_filename(info))
+    for path in (base.with_suffix(".mp3"), base):
         if path.exists():
             return path
-    raise YandexMusicError(f"yt-dlp не оставил файла для {url}")
+    return None
+
+
+def ytdlp_download(url: str, workdir: Path, progress: Optional[ProgressCb] = None) -> Path:
+    """Скачивает один трек (или первый из коллекции) и возвращает путь."""
+    try:
+        from yt_dlp import YoutubeDL
+    except ImportError as exc:  # pragma: no cover
+        raise YandexMusicError("yt-dlp не установлен: uv pip install yt-dlp") from exc
+
+    with YoutubeDL(_ytdlp_opts(workdir, "%(title).150B.%(ext)s", progress)) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = _downloaded_path(ydl, info)
+    if not path:
+        raise YandexMusicError(f"yt-dlp не оставил файла для {url}")
+    return path
+
+
+def ytdlp_track_title(info: dict) -> str:
+    title = (info.get("title") or "").strip() or "Без названия"
+    artist = (info.get("artist") or info.get("creator") or info.get("uploader") or "").strip()
+    if artist and not title.lower().startswith(artist.lower()):
+        return f"{artist} - {title}"
+    return title
+
+
+def iter_ytdlp_sources(url: str, workdir: Path, progress: Optional[ProgressCb] = None):
+    """Качает по одному треку; понимает и одиночные ссылки, и плейлисты (наборы)."""
+    try:
+        from yt_dlp import YoutubeDL
+    except ImportError as exc:  # pragma: no cover
+        raise YandexMusicError("yt-dlp не установлен: uv pip install yt-dlp") from exc
+
+    # разведка без скачивания: набор это или один трек
+    with YoutubeDL({**_ytdlp_opts(workdir, "%(title)s.%(ext)s", None),
+                    "skip_download": True, "extract_flat": "in_playlist"}) as ydl:
+        flat = ydl.extract_info(url, download=False)
+
+    entries = [e for e in (flat.get("entries") or []) if e]
+    urls: list[tuple[str, dict]] = []
+    if entries:
+        for entry in entries[:YTDLP_MAX_TRACKS]:
+            target = entry.get("url") or entry.get("webpage_url")
+            if target:
+                urls.append((target, entry))
+    else:
+        urls = [(url, flat)]
+
+    for index, (target, meta) in enumerate(urls, 1):
+        with YoutubeDL(_ytdlp_opts(workdir, f"{index:02d} - %(title).120B.%(ext)s", progress)) as ydl:
+            info = ydl.extract_info(target, download=True) or meta
+            path = _downloaded_path(ydl, info)
+        if not path:
+            continue
+        title = ytdlp_track_title({**meta, **{k: v for k, v in info.items() if v}})
+        yield Source(path=ensure_mp3(path, workdir), title=title)
+
 
 
 def sources_from_yandex(client: YandexMusicClient, kind: str, ident: str, workdir: Path,
@@ -227,17 +288,25 @@ def _safe(name: str) -> str:
     return (cleaned or "track")[:150]
 
 
-def prepare_url(client: YandexMusicClient, url: str, workdir: Path,
-                progress: Optional[ProgressCb] = None) -> list[Source]:
-    """Ссылка -> список файлов, готовых к загрузке в аккаунт."""
+def iter_sources(client: YandexMusicClient, url: str, workdir: Path,
+                 progress: Optional[ProgressCb] = None):
+    """Ссылка -> поток файлов, готовых к загрузке (по одному, без ожидания всего набора)."""
     ym = parse_yandex_link(url)
     if ym:
-        return sources_from_yandex(client, ym[0], ym[1], workdir, progress)
+        yield from sources_from_yandex(client, ym[0], ym[1], workdir, progress)
+        return
 
     if looks_like_direct_audio(url):
+        suffix = Path(urlparse(url).path).suffix
         name = _safe(Path(urlparse(url).path).stem or "track")
-        dest = download_direct(url, workdir / f"{name}{Path(urlparse(url).path).suffix}", progress)
-        return [Source(path=ensure_mp3(dest, workdir), title=name)]
+        dest = download_direct(url, workdir / f"{name}{suffix}", progress)
+        yield Source(path=ensure_mp3(dest, workdir), title=name)
+        return
 
-    path = ytdlp_download(url, workdir, progress)
-    return [Source(path=ensure_mp3(path, workdir), title=path.stem)]
+    yield from iter_ytdlp_sources(url, workdir, progress)
+
+
+def prepare_url(client: YandexMusicClient, url: str, workdir: Path,
+                progress: Optional[ProgressCb] = None) -> list[Source]:
+    """Ссылка -> список файлов (скачивает всё сразу; бот использует iter_sources)."""
+    return list(iter_sources(client, url, workdir, progress))
